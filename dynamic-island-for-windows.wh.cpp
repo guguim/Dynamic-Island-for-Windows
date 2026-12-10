@@ -1848,6 +1848,15 @@ std::atomic<bool> g_autoHiddenParked = false;          // true while OS-hidden d
 std::atomic<bool> g_fullscreenOverrideVisible = false; // user forced the island visible via hotkey while fullscreen
 std::atomic<bool> g_isFullscreen = false;              // cached fullscreen state, shared with the hotkey handler
 std::atomic<double> g_hotkeyUnhideUntil = 0.0;         // grace deadline to keep island visible after hotkey / settings unhide
+
+// True while a fullscreen app is in front and the user has not forced the island
+// back with the hotkey. In this state the island must be fully gone: no hover
+// wake-up, no click target, no transient pop-ups that could steal a click from
+// the fullscreen app (e.g. a game).
+inline bool FullscreenSuppressedNow() {
+    return g_isFullscreen.load(std::memory_order_relaxed) &&
+           !g_fullscreenOverrideVisible.load(std::memory_order_relaxed);
+}
 FILETIME g_prevIdleTime = {};
 FILETIME g_prevKernelTime = {};
 FILETIME g_prevUserTime = {};
@@ -5282,6 +5291,12 @@ std::vector<uint8_t> ReadWinRtStreamBytes(
 }
 
 void TriggerNudge() {
+    // While a fullscreen app suppresses the island, events must not un-park it:
+    // the window would be shown (and become clickable) on top of the game.
+    // The state is still recorded and shows up once fullscreen ends.
+    if (g_autoHiddenParked.load(std::memory_order_relaxed) && FullscreenSuppressedNow()) {
+        return;
+    }
     // If we're parked (auto-hidden), any real event must wake us regardless
     // of the normal throttle, or it'd never be seen until the next hook/
     // hotkey/fullscreen-recheck wake.
@@ -22532,7 +22547,8 @@ std::atomic<int64_t> g_lastMouseWakeCheckMs = 0;
 LRESULT CALLBACK LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
     if (nCode == HC_ACTION && wParam == WM_MOUSEMOVE &&
         g_settings.unhideOnHover &&
-        g_autoHiddenParked.load(std::memory_order_relaxed)) {
+        g_autoHiddenParked.load(std::memory_order_relaxed) &&
+        !FullscreenSuppressedNow()) {
         const int64_t nowMs = static_cast<int64_t>(GetTickCount64());
         const int64_t last = g_lastMouseWakeCheckMs.load(std::memory_order_relaxed);
         if (nowMs - last >= 60) {  // ~16Hz check rate for responsive unhide
@@ -22558,8 +22574,11 @@ LRESULT CALLBACK LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
 // the hook from startup -- the exact case the gate was added to avoid. Tying it
 // to the parked state means it exists only while the island is actually hidden.
 static bool MouseWakeHookWanted() {
+    // Not while a fullscreen app is suppressing the island: hovering the top of
+    // the screen in a game must never bring back an invisible, clickable island.
     return g_settings.unhideOnHover &&
-           g_autoHiddenParked.load(std::memory_order_relaxed);
+           g_autoHiddenParked.load(std::memory_order_relaxed) &&
+           !FullscreenSuppressedNow();
 }
 
 DWORD WINAPI MouseThreadProc(void*) {
@@ -24945,6 +24964,12 @@ DWORD WINAPI RenderThreadProc(void*) {
             g_isFullscreen.store(isFullscreen, std::memory_order_relaxed);
             lastFullscreenCheck = now;
         }
+        const bool fullscreenSuppressed =
+            isFullscreen && !g_fullscreenOverrideVisible.load(std::memory_order_relaxed);
+        if (fullscreenSuppressed) {
+            // Hover must not expand or reveal the island over a fullscreen app.
+            isHoverExpanded = false;
+        }
 
         // Reclaim the top of the z-order if another always-on-top window has
         // been raised over the island. Cheap and rate-limited, and skipped
@@ -25066,9 +25091,11 @@ DWORD WINAPI RenderThreadProc(void*) {
             secondary.reset();
         }
 
-        const bool fullscreenSuppressed =
-            isFullscreen && !g_fullscreenOverrideVisible.load(std::memory_order_relaxed);
-        if ((isHidden || fullscreenSuppressed) && !privacyActive && !pinned && !isHoverExpanded && !isTransientAlert) {
+        // Fullscreen suppression ignores hover, pin and transient alerts so the
+        // island never pops up over a game. Only the camera/mic privacy dots are
+        // kept (and the window stays click-through below).
+        if ((fullscreenSuppressed && !privacyActive) ||
+            (isHidden && !privacyActive && !pinned && !isHoverExpanded && !isTransientAlert)) {
             primary.width = 0.0f;
             primary.height = 0.0f;
             secondary.reset();
@@ -25173,7 +25200,7 @@ DWORD WINAPI RenderThreadProc(void*) {
         const bool ctrlHoverCT = hover && ctrlHeld && !g_lookupUi.open;
 
         SetClickThrough(hwnd, (primary.kind == IslandKind::Idle && !draggingOrHover && !pinned) ||
-                                  stripActive || ctrlHoverCT);
+                                  stripActive || ctrlHoverCT || fullscreenSuppressed);
 
         // Check if animating structurally
         if (std::abs(widthSpring.velocity) > 0.01f || std::abs(widthSpring.target - widthSpring.value) > 0.01f ||
@@ -25445,8 +25472,8 @@ DWORD WINAPI RenderThreadProc(void*) {
         // Only parks once the collapse animation has actually settled at 0,
         // so the shrink still animates before we cut over to OS-hidden.
         const bool wantsAutoHiddenPark =
-            !g_manuallyHidden.load() && !pinned && !isHoverExpanded && !isTransientAlert &&
-            !privacyActive && (isHidden || fullscreenSuppressed) &&
+            !g_manuallyHidden.load() && !privacyActive &&
+            (fullscreenSuppressed || (isHidden && !pinned && !isHoverExpanded && !isTransientAlert)) &&
             widthSpring.value < 0.5f && heightSpring.value < 0.5f &&
             std::fabs(widthSpring.velocity) < 0.5f && std::fabs(heightSpring.velocity) < 0.5f;
 
